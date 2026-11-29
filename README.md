@@ -22,7 +22,7 @@ pinned hash is what makes the pull tamper-evident.
 
 | | |
 |---|---|
-| **Encode** | `libx264`, `libwebp`, native `aac` / `pcm_s16le` / `mjpeg`, `h264_nvenc` |
+| **Encode** | `libx264`, `libwebp`, `libvpx-vp9` (transparent WebM), native `aac` / `pcm_s16le` / `mjpeg`, `h264_nvenc` |
 | **Decode** | native `h264`, `hevc`, `prores`, `vp8`/`vp9`, `mp3`, `aac`, `pcm`, plus `libdav1d` for AV1 |
 | **Filters** | `libzimg` (`zscale`) + native `tonemap`, and the CUDA filter family (`scale_cuda`, …) |
 | **I/O** | mp4/mov/mkv/HLS-fMP4/rawvideo/wav/f32le/image2, concat demuxer, lavfi indev, `https` via OpenSSL |
@@ -32,12 +32,14 @@ selects them yet — `FFMPEG.Options.H264()` picks libx264 (or videotoolbox on d
 code path passes `-hwaccel`. They are reserved for a future GPU encode path and are near-free to
 carry: a header-only build dependency, with the driver libraries loaded via dlopen at runtime.
 
-Deliberately **not** linked: x265, aom, vpx, lame, vorbis/ogg, theora, speex, opencore-amr,
+Deliberately **not** linked: x265, aom, lame, vorbis/ogg, theora, speex, opencore-amr,
 vo-amrwbenc, rubberband, vidstab, soxr. Nothing in the pipeline *encodes* any of those formats,
 and ffmpeg's **native decoders** cover all of them — so ingest of HEVC (the iPhone default), WebM,
 mp3, AMR and friends is unaffected. For reference, the last build that linked them all was 121 MB
 of binaries / a 34.7 MB asset; aom, x265 and vpx accounted for most of the difference, and aom and
-x265 also dominated compile time.
+x265 also dominated compile time. libvpx came back for one job: VP9 is the only codec that carries
+an alpha channel in WebM, which transparent intro animations need (the verify stage runs that
+conversion).
 
 Three pieces are load-bearing and must survive any future trimming:
 
