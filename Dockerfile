@@ -7,13 +7,13 @@
 # videotoolbox on dev Macs) — they are reserved for a future GPU encode path and are near-free
 # to carry: a header-only build dep, and driver libs loaded via dlopen at runtime.
 #
-#   encode : libx264, libwebp, aac, pcm_s16le/pcm_f32le, mjpeg   (h264_nvenc reserved for GPU)
+#   encode : libx264, libwebp, libvpx-vp9 (alpha WebM), aac, pcm_s16le/pcm_f32le, mjpeg   (h264_nvenc reserved for GPU)
 #   decode : h264, hevc, prores, vp8/vp9, mp3, aac, pcm — all native to ffmpeg — plus dav1d for AV1
 #   filter : zscale (libzimg) + tonemap, on essentially every command the pipeline runs
 #   bsf    : h264_metadata, appended to every H.264 encode
 #   io     : mp4/mov/mkv/hls-fmp4/rawvideo/wav/f32le/image2, concat demuxer, lavfi indev, https
 #
-# Encoders for formats nothing produces (HEVC/x265, AV1/aom, VP9/vpx, mp3/lame, vorbis, theora,
+# Encoders for formats nothing produces (HEVC/x265, AV1/aom, mp3/lame, vorbis, theora,
 # speex, AMR, rubberband, vidstab, soxr) are intentionally absent — their *decoders* are native to
 # ffmpeg, so ingest of those formats is unaffected. Three things here are load-bearing and must
 # not be trimmed: libzimg (zscale), openssl (S3 https reads) and the lavfi indev (anullsrc).
@@ -21,7 +21,7 @@
 # The ffmpeg release to build. The normal bump flow is: update FFMPEG_VERSION and FFMPEG_SHA256
 # (in the build stage below) together, commit, tag. `--build-arg FFMPEG_VERSION=x.y.z` still
 # works for ad-hoc builds of other versions; build-ubuntu.sh then blanks the sha check.
-ARG FFMPEG_VERSION=8.1.2
+ARG FFMPEG_VERSION=8.1.3
 
 FROM --platform=linux/amd64 ubuntu:24.04 AS build
 
@@ -110,6 +110,20 @@ RUN git clone --depth 1 --branch "${LIBWEBP_VERSION}" https://chromium.googlesou
     make install && \
     cd .. && rm -rf libwebp
 
+# libvpx — the only encoder that writes a VP9 alpha channel into WebM: intro animations editors
+# export as ProRes 4444 / QuickTime Animation are converted to the transparent WebM that the
+# browser previews and Remotion overlay. --as=nasm because yasm is not installed.
+ARG LIBVPX_VERSION=v1.17.0
+ARG LIBVPX_COMMIT=6df3ec34557879fff673706f4a1d9fbd0f3a6f0e
+RUN git clone --depth 1 --branch "${LIBVPX_VERSION}" https://chromium.googlesource.com/webm/libvpx && \
+    cd libvpx && \
+    test "$(git rev-parse HEAD)" = "${LIBVPX_COMMIT}" || { echo "libvpx tag ${LIBVPX_VERSION} no longer points at ${LIBVPX_COMMIT}"; exit 1; } && \
+    ./configure --prefix=/opt --enable-static --disable-shared --enable-pic --as=nasm \
+        --disable-examples --disable-tools --disable-docs --disable-unit-tests && \
+    make -j$(nproc) && \
+    make install && \
+    cd .. && rm -rf libvpx
+
 # zimg — backs the zscale filter, which every tonemapping/colour-normalising command depends on.
 ARG ZIMG_VERSION=release-3.0.6
 ARG ZIMG_COMMIT=f819b14e8f39d1282400b0d9543e8ef73c1b2bbd
@@ -155,7 +169,7 @@ RUN git clone --depth 1 --branch "${NV_CODEC_HEADERS_VERSION}" https://github.co
 # above; pass FFMPEG_SHA256="" (build-ubuntu.sh does this automatically for non-default versions)
 # to skip the check, loudly.
 ARG FFMPEG_VERSION
-ARG FFMPEG_SHA256=464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c
+ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
 RUN curl -LO https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz && \
     if [ -n "${FFMPEG_SHA256}" ]; then \
         echo "${FFMPEG_SHA256}  ffmpeg-${FFMPEG_VERSION}.tar.xz" | sha256sum -c; \
@@ -205,6 +219,7 @@ RUN PKG_CONFIG_PATH="/opt/lib/pkgconfig:/opt/lib/x86_64-linux-gnu/pkgconfig:/opt
     --enable-libx264 \
     --enable-libzimg \
     --enable-libwebp \
+    --enable-libvpx \
     --enable-libdav1d \
     --enable-libopus
 
@@ -241,7 +256,7 @@ OUT="/output/ffmpeg-${FFMPEG_VERSION}-amd64-static"
 need2() { list=$1; shift; for n in "$@"; do "$OUT/ffmpeg" -hide_banner "-$list" | awk '{print $2}' | grep -x -- "$n" > /dev/null || { echo "MISSING ${list%s}: $n"; exit 1; }; done; }
 need1() { list=$1; shift; for n in "$@"; do "$OUT/ffmpeg" -hide_banner "-$list" | awk '{print $1}' | grep -x -- "$n" > /dev/null || { echo "MISSING ${list%s}: $n"; exit 1; }; done; }
 
-need2 encoders  libx264 libwebp libopus aac pcm_s16le pcm_f32le mjpeg h264_nvenc
+need2 encoders  libx264 libwebp libvpx-vp9 libopus aac pcm_s16le pcm_f32le mjpeg h264_nvenc
 need2 decoders  h264 hevc prores vp8 vp9 mp3 aac png webp libdav1d
 need2 filters   zscale tonemap loudnorm gblur zoompan vstack xstack overlay tpad scale_cuda
 need2 muxers    mp4 mov matroska hls webp image2 rawvideo wav f32le
@@ -281,6 +296,14 @@ printf "file '%s'\nfile '%s'\n" "$PWD/sdr.mp4" "$PWD/sdr.mp4" > list.txt
 mkdir hls
 "$OUT/ffmpeg" -v error -i sdr.mp4 -c copy -f hls -hls_time 1 -hls_segment_type fmp4 \
     -master_pl_name master.m3u8 hls/stream.m3u8
+
+# Alpha intro: an RGBA QuickTime Animation source (what editors export) to VP9 WebM with an alpha
+# channel, in the command shape getmoments' TransparentWebmWorker runs. The muxer must tag
+# alpha_mode=1 or browsers and Remotion paint the layer opaque.
+"$OUT/ffmpeg" -v error -f lavfi -i 'color=c=black@0.0:s=320x180:d=0.5,format=rgba' -c:v qtrle -y anim.mov
+"$OUT/ffmpeg" -v error -i anim.mov -map 0:v:0 -an -c:v libvpx-vp9 -pix_fmt yuva420p -auto-alt-ref 0 \
+    -crf 30 -b:v 0 -deadline good -cpu-used 4 -row-mt 1 -y alpha.webm
+"$OUT/ffprobe" -v error -show_entries stream_tags=alpha_mode -of csv=p=0 alpha.webm | grep -x 1 > /dev/null || { echo "alpha.webm lost its alpha channel"; exit 1; }
 
 # The runtime contract is "runs on bare ubuntu:24.04": glibc family, libstdc++ (zimg is C++),
 # libgcc_s and libz only. Anything else must fail the build, not the first production job.
